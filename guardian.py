@@ -1,5 +1,3 @@
-# ATTENTION: This is a vibe coded python bot!
-
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -16,6 +14,9 @@ DB_WARNS = "warns.db"
 DB_LOGCONFIG = "logconfig.db"
 DB_AUTOMOD = "automod_presets.db"
 DB_VERIFY = "verify.db"
+DB_WELCOME = "welcome.db"
+DB_AUTOROLE = "autorole.db"
+DB_TICKETS = "tickets.db"
 BADWORDS_FILE = "badwords.json"
 
 logging.basicConfig(level=logging.INFO)
@@ -61,6 +62,73 @@ class VerificationView(discord.ui.View):
             await interaction.followup.send("❌ An error occurred while verifying.", ephemeral=True)
 
 
+# ----------------- TICKET SYSTEM VIEWS -----------------
+class TicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Create Ticket", style=discord.ButtonStyle.blue, custom_id="persistent_ticket_button", emoji="🎫")
+    async def create_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        bot = interaction.client
+
+        config = bot.ticket_cache.get(guild.id)
+        if not config:
+            await interaction.followup.send("❌ Tickets are not set up on this server.", ephemeral=True)
+            return
+
+        category_id = config.get("category_id")
+        category = guild.get_channel(category_id) if category_id else None
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True, view_channel=True),
+            guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True, view_channel=True)
+        }
+
+        try:
+            channel = await guild.create_text_channel(
+                name=f"ticket-{interaction.user.name}",
+                category=category,
+                overwrites=overwrites,
+                reason=f"Ticket created by {interaction.user}"
+            )
+        except discord.Forbidden:
+            await interaction.followup.send("❌ I lack permissions to create channels.", ephemeral=True)
+            return
+        except Exception as e:
+            logging.exception(e)
+            await interaction.followup.send("❌ An error occurred while creating the ticket channel.", ephemeral=True)
+            return
+
+        embed = discord.Embed(
+            title="🎫 Ticket Opened",
+            description=f"Welcome {interaction.user.mention} to your ticket channel!\nStaff will assist you shortly. Click the button below to close this ticket.",
+            color=discord.Color.blue()
+        )
+        await channel.send(embed=embed, view=TicketControlView())
+        await interaction.followup.send(f"✅ Ticket channel created: {channel.mention}", ephemeral=True)
+
+
+class TicketControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.red, custom_id="persistent_close_ticket_button", emoji="🔒")
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        channel = interaction.channel
+        await channel.send("🔒 Closing ticket in 5 seconds...")
+        await asyncio.sleep(5)
+        try:
+            await channel.delete(reason="Ticket closed by user/staff")
+        except discord.Forbidden:
+            await interaction.followup.send("❌ I lack permissions to delete this channel.", ephemeral=True)
+        except Exception as e:
+            logging.exception(e)
+
+
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=discord.Intents.all())
@@ -70,12 +138,17 @@ class MyBot(commands.Bot):
         self.badwords_pattern = None
         self.log_channel_cache = {}
         self.verify_cache = {}
+        self.welcome_cache = {}
+        self.autorole_cache = {}
+        self.ticket_cache = {}
 
     async def setup_hook(self):
         await self.init_dbs()
         await self.load_caches()
         
         self.add_view(VerificationView())
+        self.add_view(TicketView())
+        self.add_view(TicketControlView())
         
         await self.tree.sync()
         logging.info("Bot ready with DBs and commands synced!")
@@ -85,7 +158,10 @@ class MyBot(commands.Bot):
             (DB_WARNS, "CREATE TABLE IF NOT EXISTS warns (guild_id INTEGER, user_id INTEGER, moderator_id INTEGER, reason TEXT, timestamp TEXT)"),
             (DB_LOGCONFIG, "CREATE TABLE IF NOT EXISTS logconfig (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)"),
             (DB_AUTOMOD, "CREATE TABLE IF NOT EXISTS automod_presets (guild_id INTEGER PRIMARY KEY, mention_spam INTEGER DEFAULT 0, bad_words INTEGER DEFAULT 0, links INTEGER DEFAULT 0)"),
-            (DB_VERIFY, "CREATE TABLE IF NOT EXISTS verify_config (guild_id INTEGER PRIMARY KEY, unverified_role_id INTEGER, verified_role_id INTEGER)")
+            (DB_VERIFY, "CREATE TABLE IF NOT EXISTS verify_config (guild_id INTEGER PRIMARY KEY, unverified_role_id INTEGER, verified_role_id INTEGER)"),
+            (DB_WELCOME, "CREATE TABLE IF NOT EXISTS welcome_config (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message TEXT)"),
+            (DB_AUTOROLE, "CREATE TABLE IF NOT EXISTS autorole_config (guild_id INTEGER PRIMARY KEY, role_id INTEGER)"),
+            (DB_TICKETS, "CREATE TABLE IF NOT EXISTS ticket_config (guild_id INTEGER PRIMARY KEY, category_id INTEGER)")
         ]
         for dbf, q in tables:
             async with aiosqlite.connect(dbf) as db:
@@ -115,6 +191,21 @@ class MyBot(commands.Bot):
             async with db.execute("SELECT guild_id, unverified_role_id, verified_role_id FROM verify_config") as cur:
                 async for row in cur:
                     self.verify_cache[row[0]] = {"unverified": row[1], "verified": row[2]}
+
+        async with aiosqlite.connect(DB_WELCOME) as db:
+            async with db.execute("SELECT guild_id, channel_id, message FROM welcome_config") as cur:
+                async for row in cur:
+                    self.welcome_cache[row[0]] = {"channel": row[1], "message": row[2]}
+
+        async with aiosqlite.connect(DB_AUTOROLE) as db:
+            async with db.execute("SELECT guild_id, role_id FROM autorole_config") as cur:
+                async for row in cur:
+                    self.autorole_cache[row[0]] = row[1]
+
+        async with aiosqlite.connect(DB_TICKETS) as db:
+            async with db.execute("SELECT guild_id, category_id FROM ticket_config") as cur:
+                async for row in cur:
+                    self.ticket_cache[row[0]] = {"category_id": row[1]}
 
     @staticmethod
     def normalize_text(txt: str) -> str:
@@ -162,7 +253,10 @@ async def help_command(interaction: discord.Interaction):
             "`/automod toggle [preset] [on/off]` - Manage filters\n"
             "`/lock [channel] [reason]` - Prevent users from sending messages\n"
             "`/unlock [channel] [reason]` - Allow users to send messages\n"
-            "`/setup_verify [unverified_role] [verified_role]` - Send verification panel"
+            "`/setup_verify [unverified_role] [verified_role]` - Send verification panel\n"
+            "`/setup_welcome [channel] [message]` - Set up welcome system\n"
+            "`/setup_autorole [role] [enabled]` - Auto-assign roles on join\n"
+            "`/setup_tickets [category] [channel]` - Create a support ticket panel"
         ),
         inline=False
     )
@@ -202,6 +296,15 @@ async def log_embed(guild: discord.Guild, title: str, desc: str, color: discord.
         except Exception:
             logging.warning(f"Missing perms in {ch.name}")
 
+def safe_format(template: str, **kwargs) -> str:
+    try:
+        return template.format(**kwargs)
+    except Exception:
+        result = template
+        for key, val in kwargs.items():
+            result = result.replace(f"{{{key}}}", str(val))
+        return result
+
 # ----------------- AUTOMOD -----------------
 
 async def get_automod_presets(gid: int) -> dict:
@@ -233,6 +336,14 @@ async def on_ready():
 @bot.event
 async def on_message(msg: discord.Message):
     if msg.author.bot or not msg.guild: return
+
+    # Skip AutoMod filters for higher ups (moderators & administrators)
+    if (msg.author.guild_permissions.manage_messages or 
+        msg.author.guild_permissions.kick_members or 
+        msg.author.guild_permissions.ban_members or 
+        msg.author.guild_permissions.administrator):
+        return
+
     presets = await get_automod_presets(msg.guild.id)
     content = bot.normalize_text(msg.content)
     
@@ -253,7 +364,37 @@ async def on_message(msg: discord.Message):
 
 @bot.event
 async def on_member_join(member: discord.Member):
-    await log_embed(member.guild, "👋 Member Joined", f"{member.mention} joined.", discord.Color.green())
+    guild = member.guild
+    await log_embed(guild, "👋 Member Joined", f"{member.mention} joined.", discord.Color.green())
+
+    # Auto Role assignment on join
+    role_id = bot.autorole_cache.get(guild.id)
+    if role_id:
+        role = guild.get_role(role_id)
+        if role:
+            try:
+                await member.add_roles(role, reason="Automatic role on join")
+            except Exception as e:
+                logging.warning(f"Failed to auto-assign role in {guild.name}: {e}")
+
+    # Welcomer welcome message dispatch
+    welcome_config = bot.welcome_cache.get(guild.id)
+    if welcome_config:
+        channel_id = welcome_config.get("channel")
+        channel = guild.get_channel(channel_id)
+        if channel:
+            text = welcome_config.get("message", "")
+            formatted = safe_format(
+                text,
+                user=member.mention,
+                username=member.name,
+                server=guild.name,
+                member_count=guild.member_count
+            )
+            try:
+                await channel.send(formatted)
+            except Exception as e:
+                logging.warning(f"Failed to send welcome message in {guild.name}: {e}")
 
 @bot.event
 async def on_member_remove(member: discord.Member):
@@ -345,6 +486,77 @@ async def setup_verify(interaction: discord.Interaction, unverified_role: discor
         f"✅ Verification panel sent successfully! Configured to remove {unverified_role.mention} and add {verified_role.mention}.",
         ephemeral=True
     )
+
+# ----------------- NEW MODULES SETUP -----------------
+
+@bot.tree.command(name="setup_welcome", description="Setup or update the welcome message channel and custom text")
+@app_commands.describe(
+    channel="The channel to post welcome messages in", 
+    message="Welcome text (Supports: {user}, {username}, {server}, {member_count})"
+)
+@app_commands.checks.has_permissions(administrator=True)
+async def setup_welcome(interaction: discord.Interaction, channel: discord.TextChannel, message: str):
+    await interaction.response.defer(ephemeral=True)
+
+    async with aiosqlite.connect(DB_WELCOME) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO welcome_config(guild_id, channel_id, message) VALUES (?, ?, ?)",
+            (interaction.guild.id, channel.id, message)
+        )
+        await db.commit()
+
+    bot.welcome_cache[interaction.guild.id] = {"channel": channel.id, "message": message}
+    await interaction.followup.send(f"✅ Welcome message configured in {channel.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="setup_autorole", description="Automatically assigns a role to new members on joining")
+@app_commands.describe(role="The role to assign", enabled="Set to False to disable this auto role config")
+@app_commands.checks.has_permissions(administrator=True)
+async def setup_autorole(interaction: discord.Interaction, role: discord.Role, enabled: bool = True):
+    await interaction.response.defer(ephemeral=True)
+
+    if not enabled:
+        async with aiosqlite.connect(DB_AUTOROLE) as db:
+            await db.execute("DELETE FROM autorole_config WHERE guild_id = ?", (interaction.guild.id,))
+            await db.commit()
+        bot.autorole_cache.pop(interaction.guild.id, None)
+        await interaction.followup.send("✅ Auto role assignment has been disabled.", ephemeral=True)
+        return
+
+    async with aiosqlite.connect(DB_AUTOROLE) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO autorole_config(guild_id, role_id) VALUES (?, ?)",
+            (interaction.guild.id, role.id)
+        )
+        await db.commit()
+
+    bot.autorole_cache[interaction.guild.id] = role.id
+    await interaction.followup.send(f"✅ Auto role configured to grant {role.mention} to new arrivals.", ephemeral=True)
+
+
+@bot.tree.command(name="setup_tickets", description="Setup ticket panel and category for ticket channels")
+@app_commands.describe(category="The category where tickets should be made", channel="The channel to send the ticket panel in")
+@app_commands.checks.has_permissions(administrator=True)
+async def setup_tickets(interaction: discord.Interaction, category: discord.CategoryChannel, channel: discord.TextChannel):
+    await interaction.response.defer(ephemeral=True)
+
+    async with aiosqlite.connect(DB_TICKETS) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO ticket_config(guild_id, category_id) VALUES (?, ?)",
+            (interaction.guild.id, category.id)
+        )
+        await db.commit()
+
+    bot.ticket_cache[interaction.guild.id] = {"category_id": category.id}
+
+    embed = discord.Embed(
+        title="🎫 Support Tickets",
+        description="Need assistance? Click the button below to create a private channel and reach the moderation team.",
+        color=discord.Color.blue()
+    )
+
+    await channel.send(embed=embed, view=TicketView())
+    await interaction.followup.send(f"✅ Ticket panel created in {channel.mention}. Channels will appear inside the **{category.name}** category.", ephemeral=True)
 
 # ----------------- WARNING SYSTEM -----------------
 
